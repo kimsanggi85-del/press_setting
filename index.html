@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>설비별 세팅표준 v1.2 · 태진다이텍</title>
+<title>설비별 세팅표준 v1.3 · 태진다이텍</title>
 <script>/* QR encoder (qrcode-generator, MIT) — 내장: 외부망 없이도 생성 */
 //---------------------------------------------------------------------
 //
@@ -3455,7 +3455,7 @@ function openReq(mno,itemId,preField,preVal){
            ["w","폭W (mm)"],["p","피치P (mm)"],["spm","최대SPM"]];
   openModal(`수정요청 등록 · ${esc(m.no)}호기`,
     `<div class="info">기종 <b>${esc(it.name)}</b> · 바꿀 항목만 고치세요. 건드리지 않은 항목은 그대로 둡니다.
-      <br>품질 승인 후 표준서에 반영되고 개정번호가 올라갑니다.</div>
+      <br><b>다이하이트</b>는 등록 즉시 <b>자동승인</b>되어 표준서에 반영되고 개정번호가 올라갑니다. 그 외 항목은 품질 승인 후 반영됩니다.</div>
      ${F.map(([k,lbl])=>`<div class="fld rqf">
         <label>${lbl} <span class="muted">현재 ${esc(String(it[k]??"")||"—")}</span></label>
         <input id="rq_${k}" data-k="${k}" value="${esc(k===preField&&preVal!=null?preVal:String(it[k]??""))}"></div>`).join("")}
@@ -3489,17 +3489,54 @@ function openReq(mno,itemId,preField,preVal){
     if(!rs) return alert("변경 사유는 필수입니다.");
     if(!auth) return needLogin();
     $("#rqS").disabled=true;
-    await commit(()=>{S.reqs.unshift({id:uid(),ts:nowISO(),by:uname(),mno:String(mno),itemId,itemName:it.name,
-      changes:d.map(x=>({field:x.k,old:x.old,new:x.nv})),reason:rs,status:"pending"});});
+    let cx={};
+    await commit(()=>{ cx=pushEditReq(mno,itemId,it.name,d.map(x=>({field:x.k,old:x.old,new:x.nv})),rs,{}); });
     closeModal();
-    const lines=d.map(x=>`· ${x.lbl} : ${x.old||"—"} → ${x.nv||"—"}`).join("\n");
-    const sent=await ntfyPush(
+    const lineOf=x=>`· ${x.lbl} : ${x.old||"—"} → ${x.nv||"—"}`;
+    const dA=cx.auto?d.filter(x=>x.k==="dh"):[], dP=cx.auto?d.filter(x=>x.k!=="dh"):d;
+    let sent=true;
+    if(dA.length) sent=await ntfyPush(
+      `세팅표준 자동승인 · ${m.no}호기`,
+      `${m.maker} ${m.ton}톤 ${m.no}호기 / ${it.name}\n${dA.map(lineOf).join("\n")}\n사유 : ${rs}\n요청자 : ${uname()}\n반영 개정 : ${revNo(S.rev)}`,
+      ["white_check_mark"], 3, appUrl(m.no));
+    if(dP.length) sent=await ntfyPush(
       `세팅표준 승인요청 · ${m.no}호기`,
-      `${m.maker} ${m.ton}톤 ${m.no}호기 / ${it.name}\n${lines}\n사유 : ${rs}\n요청자 : ${uname()}\n\n승인 대기 ${pendCnt()}건`,
-      ["pencil","warning"], 4, appUrl(m.no));
-    alert(`수정요청 ${d.length}건을 등록했습니다.\n품질 승인 후 표준서에 반영됩니다.`
-      + (sent?"\n\n승인자에게 알림을 보냈습니다.":"\n\n(알림 전송 실패 — 요청은 정상 등록됨)"));
+      `${m.maker} ${m.ton}톤 ${m.no}호기 / ${it.name}\n${dP.map(lineOf).join("\n")}\n사유 : ${rs}\n요청자 : ${uname()}\n\n승인 대기 ${pendCnt()}건`,
+      ["pencil","warning"], 4, appUrl(m.no)) && sent;
+    alert((dA.length?`다이하이트 변경을 자동승인해 표준서에 반영했습니다 — ${revNo(S.rev)}\n`:"")
+      + (dP.length?`그 외 ${dP.length}건은 수정요청으로 등록했습니다. 품질 승인 후 반영됩니다.\n`:"")
+      + (sent?"\n알림을 보냈습니다.":"\n(알림 전송 실패 — 등록은 정상 처리됨)"));
   };
+}
+
+/* ═══ 다이하이트 자동승인 ═══
+   값 수정 요청 중 다이하이트 변경은 등록 즉시 표준서에 반영(개정번호 상승)하고 '자동승인'으로 기록한다.
+   그 외 항목(재질·두께·폭·피치·SPM·기종명)은 지금처럼 승인자 승인 대기.
+   commit() 안에서 호출. ctx 를 넘기면 한 번 저장에 개정번호는 한 번만 올린다. */
+const AUTO_BY="자동승인";
+function pushEditReq(mno,itemId,itemName,changes,reason,ctx){
+  ctx=ctx||{}; ctx.auto=ctx.auto||0; ctx.pend=ctx.pend||0;
+  let dh=changes.filter(c=>c.field==="dh"), etc=changes.filter(c=>c.field!=="dh");
+  const ii=itOf(mOf(mno),itemId);
+  if(dh.length&&!ii){ etc=changes; dh=[]; }
+  if(dh.length){
+    const ts=nowISO();
+    const rq={id:uid(),ts,by:uname(),mno:String(mno),itemId,itemName,changes:dh,reason,
+              status:"approved",appBy:AUTO_BY,appTs:ts,auto:true};
+    S.reqs.unshift(rq);
+    if(!ctx.bumped){ S.rev=S.rev+1; S.revDate=today(); ctx.bumped=true; }
+    dh.forEach(c=>{
+      const old=String(ii.dh??""); ii.dh=c.new;
+      S.logs.unshift({id:uid(),ts,rev:S.rev,mno:String(mno),reason,by:rq.by,appBy:AUTO_BY,reqId:rq.id,
+        act:"req",itemId,itemName,field:FIELDS.dh,old,new:c.new});
+    });
+    ctx.auto++;
+  }
+  if(etc.length){
+    S.reqs.unshift({id:uid(),ts:nowISO(),by:uname(),mno:String(mno),itemId,itemName,changes:etc,reason,status:"pending"});
+    ctx.pend++;
+  }
+  return ctx;
 }
 
 async function decide(reqId,ok){
@@ -3586,7 +3623,7 @@ function saveEdits(){
   const asReq = !isAdmin();     /* 수정가능자는 승인요청으로 */
   openModal(asReq?`표 수정 승인요청 · ${esc(m.no)}호기`:`표 직접수정 저장 · ${esc(m.no)}호기`,
     `<div class="info">${asReq
-        ? `변경 <b>${n}</b>건을 <b>승인요청</b>으로 올립니다. 승인자(4001 · 4003 · 4005)가 승인하면 표준서에 반영됩니다.`
+        ? `변경 <b>${n}</b>건을 올립니다. <b>다이하이트</b>는 저장 즉시 <b>자동승인</b>되어 반영되고, 그 외 항목은 승인자(4001 · 4003 · 4005)가 승인하면 반영됩니다.`
         : `변경 <b>${n}</b>건을 반영합니다. 저장하면 개정번호가 ${revNo(S.rev+1)} 로 올라갑니다.`}</div>
      <div class="tw" style="max-height:38vh;margin-bottom:12px"><table><thead><tr>
        <th>기종명</th><th>항목</th><th class="num">변경전</th><th class="num">변경후</th></tr></thead>
@@ -3604,21 +3641,26 @@ function saveEdits(){
       const byItem={};
       list.forEach(x=>{ (byItem[x.id]=byItem[x.id]||{name:x.name,ch:[]}).ch.push({field:x.k,old:x.old,new:x.nv}); });
       const ids=Object.keys(byItem);
+      let cx={};
       await commit(()=>{
-        ids.forEach(id=>{
-          S.reqs.unshift({id:uid(),ts:nowISO(),by:uname(),mno:String(m.no),itemId:id,
-            itemName:byItem[id].name,changes:byItem[id].ch,reason:rs,status:"pending"});
-        });
+        cx={};
+        ids.forEach(id=>{ pushEditReq(m.no,id,byItem[id].name,byItem[id].ch,rs,cx); });
         editMode=false; edits={};
       });
       closeModal();
-      const body=ids.map(id=>`[${byItem[id].name}]\n`+byItem[id].ch
-        .map(c=>`· ${FIELDS[c.field]||c.field} : ${c.old||"—"} → ${c.new||"—"}`).join("\n")).join("\n");
-      const sent=await ntfyPush(`세팅표준 승인요청 · ${m.no}호기`,
-        `${m.maker} ${m.ton}톤 ${m.no}호기 / 기종 ${ids.length}종 · 변경 ${n}건\n${body}\n사유 : ${rs}\n요청자 : ${uname()}\n\n승인 대기 ${pendCnt()}건`,
-        ["pencil","warning"], 4, appUrl(m.no));
-      alert(`승인요청 ${ids.length}건(변경 ${n}건)을 등록했습니다.\n승인자가 승인하면 표준서에 반영됩니다.`
-        + (sent?"\n\n승인자에게 알림을 보냈습니다.":"\n\n(알림 전송 실패 — 요청은 정상 등록됨)"));
+      const bodyOf=f=>ids.map(id=>{ const ch=byItem[id].ch.filter(f); return ch.length?`[${byItem[id].name}]\n`+ch
+        .map(c=>`· ${c.field==="name"?"기종명":FIELDS[c.field]||c.field} : ${c.old||"—"} → ${c.new||"—"}`).join("\n"):""; }).filter(Boolean).join("\n");
+      const bA=cx.auto?bodyOf(c=>c.field==="dh"):"", bP=cx.pend?bodyOf(c=>!cx.auto||c.field!=="dh"):"";
+      let sent=true;
+      if(bA) sent=await ntfyPush(`세팅표준 자동승인 · ${m.no}호기`,
+        `${m.maker} ${m.ton}톤 ${m.no}호기 / 다이하이트 ${cx.auto}종\n${bA}\n사유 : ${rs}\n요청자 : ${uname()}\n반영 개정 : ${revNo(S.rev)}`,
+        ["white_check_mark"], 3, appUrl(m.no));
+      if(bP) sent=await ntfyPush(`세팅표준 승인요청 · ${m.no}호기`,
+        `${m.maker} ${m.ton}톤 ${m.no}호기 / 기종 ${cx.pend}종\n${bP}\n사유 : ${rs}\n요청자 : ${uname()}\n\n승인 대기 ${pendCnt()}건`,
+        ["pencil","warning"], 4, appUrl(m.no)) && sent;
+      alert((cx.auto?`다이하이트 ${cx.auto}종을 자동승인해 표준서에 반영했습니다 — ${revNo(S.rev)}\n`:"")
+        + (cx.pend?`그 외 항목은 승인요청 ${cx.pend}건으로 등록했습니다. 승인자가 승인하면 반영됩니다.\n`:"")
+        + (sent?"\n알림을 보냈습니다.":"\n(알림 전송 실패 — 등록은 정상 처리됨)"));
       return;
     }
     await commit(()=>{
